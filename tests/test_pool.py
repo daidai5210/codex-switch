@@ -5,6 +5,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from router.backend import Backend
+from router.model_spec import ModelSpec
 from router.pool import AccountPool, FAILOVER_STATUSES
 
 
@@ -14,7 +15,7 @@ class TestAccountPool(unittest.TestCase):
             name="test",
             url="https://api.example.com/v1",
             protocol="openai",
-            models=["m1"],
+            model_specs=[ModelSpec("m1")],
             keys=keys,
             strategy=strategy,
         )

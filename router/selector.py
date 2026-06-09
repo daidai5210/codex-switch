@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
-from router.backend import Backend, BackendRegistry, load_backends
+from router.backend import Backend, BackendRegistry, CapabilityError, ModelNotFoundError, load_backends
 from router.concurrency import concurrency_limiter
 from router.pool import AccountPool, FAILOVER_STATUSES
+from router.request_analysis import RequestProfile, analyze_request
+from router.routing_mode import is_auto_model
 
+log = logging.getLogger("codex-switch")
 
 CLIENT_PROTOCOLS = frozenset({"responses", "chat", "anthropic"})
 
@@ -18,6 +22,10 @@ class RouteSelection:
     api_key: str
     client_protocol: str
     model: str
+    requested_model: str = ""
+    profile: RequestProfile | None = None
+    auto_routed: bool = False
+    routing_mode: str = "explicit"  # explicit | auto
 
     @property
     def backend_protocol(self) -> str:
@@ -46,16 +54,45 @@ class Selector:
     def select(self, client_protocol: str, body: dict) -> RouteSelection:
         if client_protocol not in CLIENT_PROTOCOLS:
             raise ValueError(f"unknown client protocol: {client_protocol}")
-        model = str(body.get("model") or "")
-        backend = self.registry.resolve(model or None)
+
+        profile = analyze_request(client_protocol, body)
+        requested_model = str(body.get("model") or "")
+
+        if is_auto_model(requested_model):
+            backend, spec = self.registry.resolve_auto(
+                needs_vision=profile.has_images,
+                estimated_tokens=profile.estimated_tokens,
+            )
+            routing_mode = "auto"
+            auto_routed = True
+        else:
+            backend, spec = self.registry.resolve_explicit(
+                requested_model,
+                needs_vision=profile.has_images,
+                estimated_tokens=profile.estimated_tokens,
+            )
+            routing_mode = "explicit"
+            auto_routed = False
+
         pool = self.pool_for(backend)
         api_key = pool.acquire()
         pool.mark_busy(api_key, 1)
+
+        log.info(
+            "route mode=%s client=%s backend=%s model=%s (requested=%s vision=%s tokens~%d)",
+            routing_mode, client_protocol, backend.name, spec.name,
+            requested_model or "auto", profile.has_images, profile.estimated_tokens,
+        )
+
         return RouteSelection(
             backend=backend,
             api_key=api_key,
             client_protocol=client_protocol,
-            model=model or backend.models[0] if backend.models else "",
+            model=spec.name,
+            requested_model=requested_model,
+            profile=profile,
+            auto_routed=auto_routed,
+            routing_mode=routing_mode,
         )
 
     def release_busy(self, selection: RouteSelection) -> None:
@@ -70,3 +107,12 @@ class Selector:
         for key in pool.failover_keys(exclude=selection.api_key):
             return key
         return None
+
+
+__all__ = [
+    "Selector",
+    "RouteSelection",
+    "CapabilityError",
+    "ModelNotFoundError",
+    "CLIENT_PROTOCOLS",
+]

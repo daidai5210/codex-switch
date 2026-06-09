@@ -3,7 +3,30 @@
 #
 # BACKENDS_FILE=./backends.yaml  # override path in .env
 
+# Shared model capabilities (optional). Backends can reference models by name only.
+models_catalog:
+  deepseek-chat:
+    context_window: 131072
+    vision: false
+  deepseek-reasoner:
+    context_window: 131072
+    vision: false
+  qwen-vl-max:
+    context_window: 131072
+    vision: true
+  MiniMax-M3:
+    context_window: 200000
+    vision: false
+  claude-sonnet-4-20250514:
+    context_window: 200000
+    vision: true
+
 default_backend: deepseek-1
+
+# model=auto: load-balance across capable models (random or round_robin)
+auto:
+  strategy: random       # random | round_robin
+  models: []             # empty = all models in all backends; or list specific models
 
 backends:
   - name: deepseek-1
@@ -19,8 +42,21 @@ backends:
     max_concurrency: 5
     weight: 1
 
+  - name: bailian
+    url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    protocol: openai
+    models:
+      - name: qwen-plus
+        context_window: 131072
+        vision: false
+      - qwen-vl-max   # capabilities from models_catalog
+    keys:
+      - sk-your-dashscope-key
+    strategy: round_robin
+    max_concurrency: 5
+
   - name: minimax-relay
-    url: https://api.xixixixi.cloud/v1
+    url: https://api.example-relay.com/v1
     protocol: openai
     models:
       - MiniMax-M3

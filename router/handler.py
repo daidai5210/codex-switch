@@ -36,6 +36,7 @@ from convert.streaming import stream_chat_to_responses
 from convert.utils import uid
 from router.concurrency import concurrency_limiter
 from router.pool import FAILOVER_STATUSES
+from router.backend import CapabilityError, ModelNotFoundError
 from router.selector import RouteSelection, Selector
 from store.context import conversation_store
 from upstream.client import STREAM_READ_ERRORS, UpstreamClient
@@ -129,9 +130,25 @@ class ProxyHandler:
         self.selector = selector or Selector()
 
     async def handle(self, client_protocol: str, body: dict) -> JSONResponse | StreamingResponse:
-        selection = self.selector.select(client_protocol, body)
         try:
-            return await self._dispatch(selection, body)
+            selection = self.selector.select(client_protocol, body)
+        except ModelNotFoundError as exc:
+            raise HTTPException(404, {"error": str(exc), "model": exc.model}) from exc
+        except CapabilityError as exc:
+            raise HTTPException(
+                400,
+                {
+                    "error": str(exc),
+                    "model": exc.model,
+                    "needs_vision": exc.needs_vision,
+                    "estimated_tokens": exc.estimated_tokens,
+                },
+            ) from exc
+
+        routed_body = dict(body)
+        routed_body["model"] = selection.model
+        try:
+            return await self._dispatch(selection, routed_body)
         finally:
             self.selector.release_busy(selection)
 

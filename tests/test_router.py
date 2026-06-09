@@ -9,14 +9,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
 from router.backend import Backend, BackendRegistry, load_backends_file, reset_registry
+from router.model_spec import ModelSpec
 from router.handler import build_upstream_payload, convert_upstream_response
 from router.selector import RouteSelection, Selector
 
 
 class TestBackendRegistry(unittest.TestCase):
     def test_model_routing(self):
-        b1 = Backend(name="a", url="https://a/v1", protocol="openai", models=["m1"], keys=["k1"])
-        b2 = Backend(name="b", url="https://b/v1", protocol="openai", models=["m2"], keys=["k2"])
+        b1 = Backend(name="a", url="https://a/v1", protocol="openai", model_specs=[ModelSpec("m1")], keys=["k1"])
+        b2 = Backend(name="b", url="https://b/v1", protocol="openai", model_specs=[ModelSpec("m2")], keys=["k2"])
         reg = BackendRegistry([b1, b2], default_name="a")
         self.assertEqual(reg.resolve("m2").name, "b")
         self.assertEqual(reg.resolve("unknown").name, "a")
@@ -42,7 +43,7 @@ backends:
             f.write(yaml_content)
             path = f.name
         try:
-            backends, default = load_backends_file(path)
+            backends, default, _catalog, _auto = load_backends_file(path)
             self.assertEqual(len(backends), 2)
             self.assertEqual(default, "second")
             self.assertEqual(backends[1].protocol, "anthropic")
@@ -56,7 +57,7 @@ class TestProtocolRouting(unittest.TestCase):
             name="test",
             url="https://api.example.com/v1",
             protocol=backend_proto,
-            models=["test-model"],
+            model_specs=[ModelSpec("test-model")],
             keys=["sk-test"],
         )
         return RouteSelection(
@@ -122,8 +123,8 @@ class TestSelector(unittest.TestCase):
 
     def test_select_picks_backend_by_model(self):
         backends = [
-            Backend(name="ds", url="https://ds/v1", protocol="openai", models=["deepseek-chat"], keys=["k1"]),
-            Backend(name="mm", url="https://mm/v1", protocol="openai", models=["MiniMax-M3"], keys=["k2"]),
+            Backend(name="ds", url="https://ds/v1", protocol="openai", model_specs=[ModelSpec("deepseek-chat")], keys=["k1"]),
+            Backend(name="mm", url="https://mm/v1", protocol="openai", model_specs=[ModelSpec("MiniMax-M3")], keys=["k2"]),
         ]
         reg = BackendRegistry(backends)
         sel = Selector(reg)

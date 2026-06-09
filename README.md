@@ -125,6 +125,66 @@ backends:
 
 If `backends.yaml` is missing, codex-switch falls back to single-backend `.env` mode (unchanged from Phase 1).
 
+### Model capabilities (vision & context window)
+
+Each model can declare **vision** (image input) and **context_window** (max tokens). The proxy analyzes each request and auto-routes:
+
+| Request | Routing behavior |
+|---------|------------------|
+| Contains images | Random pick among `vision: true` models with enough context |
+| Text only, context fits | Use requested model (or default) |
+| Text only, context too large | Upgrade to smallest model with `context_window ≥ estimated tokens` |
+| No capable model | HTTP 400 with `needs_vision` / `estimated_tokens` |
+
+**Shared catalog** (`models_catalog` at top of YAML):
+
+```yaml
+models_catalog:
+  qwen-plus:
+    context_window: 131072
+    vision: false
+  qwen-vl-max:
+    context_window: 131072
+    vision: true
+```
+
+**Per-backend inline**:
+
+```yaml
+models:
+  - name: qwen-plus
+    context_window: 131072
+    vision: false
+  - qwen-vl-max   # merges with models_catalog if present
+```
+
+Defaults when omitted: `vision: false`, `context_window: 128000`.
+
+Token estimate uses a lightweight heuristic (text length ÷ 4 + ~1024 per image). Check `/v1/models` or `/health` for configured capabilities.
+
+### Two routing modes: explicit model vs `auto`
+
+| `model` in request | Behavior |
+|--------------------|----------|
+| **Specific name** (e.g. `MiniMax-M3`) | **Direct route** — use that exact model/backend. No silent substitution. Returns 404 if not in `backends.yaml`, 400 if vision/context insufficient. |
+| **`auto`** (or omitted) | **Pool route** — pick from `auto` pool among models that fit vision + context. Strategy: `random` or `round_robin`. API keys still load-balanced per backend `strategy`. |
+
+Configure the auto pool in `backends.yaml`:
+
+```yaml
+auto:
+  strategy: random
+  models: []              # all models, or e.g. [qwen3.7-plus, MiniMax-M3, xopdeepseekv4pro]
+```
+
+Codex `config.toml` example for load balancing:
+
+```toml
+model = "auto"
+```
+
+`/v1/models` lists `auto` as a virtual model plus all explicit models.
+
 See `docs/phase2-design.md` for architecture and research notes.
 
 ## Phase 3 features
@@ -155,8 +215,10 @@ codex-switch/
 ├── backends.yaml.example     # Multi-upstream config template
 ├── router/
 │   ├── backend.py            # Backend registry
+│   ├── model_spec.py         # Model vision/context metadata
+│   ├── request_analysis.py   # Image detection & token estimate
 │   ├── pool.py               # API key pool & strategies
-│   ├── selector.py           # Route selection
+│   ├── selector.py           # Capability-aware route selection
 │   ├── concurrency.py        # Per-key semaphores
 │   └── handler.py            # Convert + forward
 ├── convert/

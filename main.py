@@ -19,7 +19,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("codex-switch")
 
-app = FastAPI(title="codex-switch", version="0.4.0")
+app = FastAPI(title="codex-switch", version="0.5.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -90,7 +90,14 @@ async def health():
             "name": b.name,
             "url": b.url,
             "protocol": b.protocol,
-            "models": b.models,
+            "models": [
+                {
+                    "id": s.name,
+                    "context_window": s.context_window,
+                    "vision": s.vision,
+                }
+                for s in b.model_specs
+            ],
             "keys_count": len(b.keys),
             "strategy": b.strategy,
         }
@@ -99,7 +106,7 @@ async def health():
     default = registry.default
     return {
         "status": "ok",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "backends": backends_info,
         "default_backend": default.name,
         "upstream_protocol": default.protocol,
@@ -111,28 +118,27 @@ async def health():
         "upstream_max_retries": config.UPSTREAM_MAX_RETRIES,
         "conversation_store_size": conversation_store.size,
         "multi_backend": len(registry.backends) > 1 or registry.backends[0].name != "env-default",
+        "auto_pool": {
+            "strategy": registry.auto_pool.strategy,
+            "models": registry.auto_pool.models or "all",
+        },
     }
 
 
 @app.get("/v1/models")
 async def list_models():
     registry = load_backends()
-    models = registry.all_models()
-    if not models:
-        models = [config.DEFAULT_MODEL]
-
-    data = [{"id": m, "object": "model", "owned_by": "codex-switch"} for m in models]
-    default = registry.default
-
-    if default.protocol == "openai" and default.keys:
-        url = f"{default.url.rstrip('/')}/models"
-        try:
-            resp = await upstream_client.get(url, headers=auth_headers("openai", default.keys[0]))
-            if resp.status_code == 200:
-                return JSONResponse(resp.json())
-        except Exception as exc:
-            log.warning("upstream /models failed: %s", exc)
-
+    data = registry.all_model_metadata()
+    if not data:
+        data = [
+            {
+                "id": config.DEFAULT_MODEL,
+                "object": "model",
+                "owned_by": "codex-switch",
+                "context_window": 128000,
+                "vision": False,
+            }
+        ]
     return JSONResponse({"object": "list", "data": data})
 
 
