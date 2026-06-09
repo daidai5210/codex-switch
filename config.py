@@ -20,6 +20,7 @@ ANTHROPIC_VERSION = os.getenv("ANTHROPIC_VERSION", "2023-06-01")
 
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")
 UPSTREAM_MAX_RETRIES = int(os.getenv("UPSTREAM_MAX_RETRIES", "2"))
+BACKENDS_FILE = os.getenv("BACKENDS_FILE", "backends.yaml")
 
 OPENAI_NATIVE_PREFIXES = (
     "gpt-",

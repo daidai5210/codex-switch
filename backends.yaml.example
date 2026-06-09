@@ -1,0 +1,42 @@
+# Multi-upstream configuration (optional).
+# Copy to backends.yaml and edit keys. If absent, codex-switch falls back to .env.
+#
+# BACKENDS_FILE=./backends.yaml  # override path in .env
+
+default_backend: deepseek-1
+
+backends:
+  - name: deepseek-1
+    url: https://api.deepseek.com/v1
+    protocol: openai
+    models:
+      - deepseek-chat
+      - deepseek-reasoner
+    keys:
+      - sk-your-deepseek-key-1
+      - sk-your-deepseek-key-2
+    strategy: round_robin
+    max_concurrency: 5
+    weight: 1
+
+  - name: minimax-relay
+    url: https://api.xixixixi.cloud/v1
+    protocol: openai
+    models:
+      - MiniMax-M3
+    keys:
+      - sk-your-relay-key
+    strategy: failover
+    max_concurrency: 3
+    weight: 1
+
+  - name: claude-relay
+    url: https://api.anthropic.com
+    protocol: anthropic
+    models:
+      - claude-sonnet-4-20250514
+    keys:
+      - sk-ant-your-key
+    strategy: least_busy
+    max_concurrency: 2
+    weight: 1

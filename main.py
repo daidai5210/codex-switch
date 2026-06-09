@@ -4,27 +4,15 @@ import logging
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 import config
-from convert.anthropic_request import build_anthropic_payload
-from convert.anthropic_response import (
-    anthropic_response_to_responses,
-    assistant_message_from_anthropic,
-)
-from convert.anthropic_streaming import stream_anthropic_to_responses
-from convert.messages import build_messages
-from convert.request import build_chat_payload
-from convert.response import (
-    assistant_message_from_chat,
-    assistant_message_from_output,
-    chat_response_to_responses,
-)
-from convert.streaming import stream_chat_to_responses
-from convert.utils import uid
-from providers import detect_provider, get_provider_profile
+from providers import detect_provider
+from router.backend import load_backends, reset_registry
+from router.handler import ProxyHandler, auth_headers
+from router.selector import Selector
 from store.context import conversation_store
-from upstream.client import STREAM_READ_ERRORS, UpstreamClient
+from upstream.client import UpstreamClient
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL.upper(), logging.INFO),
@@ -32,7 +20,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("codex-switch")
 
-app = FastAPI(title="codex-switch", version="0.3.0")
+app = FastAPI(title="codex-switch", version="0.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -41,61 +29,15 @@ app.add_middleware(
 )
 
 upstream_client = UpstreamClient(max_retries=config.UPSTREAM_MAX_RETRIES)
+selector = Selector()
+proxy_handler = ProxyHandler(upstream_client, selector)
 
 
-def _is_anthropic() -> bool:
-    return config.UPSTREAM_PROTOCOL == "anthropic"
-
-
-def _upstream_api_key() -> str:
-    return config.ANTHROPIC_API_KEY if _is_anthropic() else config.API_KEY
-
-
-def _openai_auth_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {config.API_KEY}", "Content-Type": "application/json"}
-
-
-def _anthropic_auth_headers() -> dict[str, str]:
-    return {
-        "x-api-key": config.ANTHROPIC_API_KEY,
-        "anthropic-version": config.ANTHROPIC_VERSION,
-        "Content-Type": "application/json",
-    }
-
-
-def _upstream_auth_headers() -> dict[str, str]:
-    return _anthropic_auth_headers() if _is_anthropic() else _openai_auth_headers()
-
-
-def _upstream_url() -> str:
-    if _is_anthropic():
-        return f"{config.ANTHROPIC_BASE_URL.rstrip('/')}/v1/messages"
-    profile = get_provider_profile(config.BASE_URL)
-    path = profile.chat_completions_path().lstrip("/")
-    return f"{config.BASE_URL.rstrip('/')}/{path}"
-
-
-def _build_upstream_payload(body: dict) -> dict:
-    if _is_anthropic():
-        return build_anthropic_payload(body)
-    return build_chat_payload(body)
-
-
-def _persist_conversation(
-    body: dict,
-    response_id: str,
-    request_messages: list[dict],
-    assistant_msg: dict | None,
-) -> None:
-    if not conversation_store.should_store(body):
-        return
-    if assistant_msg is None:
-        return
-    messages = list(request_messages)
-    messages.append(assistant_msg)
-    parent_id = body.get("previous_response_id")
-    conversation_store.save(response_id, messages, parent_id=parent_id)
-    log.debug("saved conversation %s (%d messages)", response_id, len(messages))
+def _reload_backends() -> None:
+    reset_registry()
+    global selector, proxy_handler
+    selector = Selector()
+    proxy_handler = ProxyHandler(upstream_client, selector)
 
 
 @app.middleware("http")
@@ -110,138 +52,97 @@ async def proxy_auth_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-@app.post("/v1/responses")
-async def handle_responses(request: Request):
-    if not _upstream_api_key():
-        key_name = "ANTHROPIC_API_KEY" if _is_anthropic() else "API_KEY"
-        raise HTTPException(500, f"{key_name} is not set")
-
+async def _parse_json(request: Request) -> dict:
     try:
-        body = await request.json()
+        return await request.json()
     except Exception:
         raise HTTPException(400, "Request body is not valid JSON")
 
+
+@app.post("/v1/responses")
+async def handle_responses(request: Request):
+    body = await _parse_json(request)
     log.info(
-        "request protocol=%s model=%s stream=%s tools=%s prev=%s store=%s",
-        config.UPSTREAM_PROTOCOL,
-        body.get("model"),
-        body.get("stream"),
-        bool(body.get("tools")),
-        body.get("previous_response_id"),
-        body.get("store", True),
+        "responses model=%s stream=%s tools=%s",
+        body.get("model"), body.get("stream"), bool(body.get("tools")),
     )
+    return await proxy_handler.handle("responses", body)
 
-    _, request_messages = build_messages(body)
-    upstream_payload = _build_upstream_payload(body)
-    response_id = uid("resp")
-    is_stream = upstream_payload.get("stream", False)
-    model = upstream_payload["model"]
-    url = _upstream_url()
-    headers = _upstream_auth_headers()
 
-    if is_stream:
-        def on_complete(output: list[dict]):
-            assistant_msg = assistant_message_from_output(output)
-            _persist_conversation(body, response_id, request_messages, assistant_msg)
+@app.post("/v1/chat/completions")
+async def handle_chat_completions(request: Request):
+    body = await _parse_json(request)
+    log.info("chat_completions model=%s stream=%s", body.get("model"), body.get("stream"))
+    return await proxy_handler.handle("chat", body)
 
-        async def event_generator():
-            try:
-                async for upstream in upstream_client.stream_post(url, json=upstream_payload, headers=headers):
-                    if upstream.status_code != 200:
-                        err = await upstream.aread()
-                        log.error("upstream error %d: %s", upstream.status_code, err[:300])
-                        yield (
-                            f"event: error\n"
-                            f"data: {json.dumps({'type': 'error', 'code': upstream.status_code, 'message': err.decode()})}\n\n"
-                        )
-                        return
-                    stream_fn = stream_anthropic_to_responses if _is_anthropic() else stream_chat_to_responses
-                    async for chunk in stream_fn(upstream, response_id, model, on_complete=on_complete):
-                        yield chunk
-            except STREAM_READ_ERRORS as exc:
-                log.warning("unhandled upstream stream read error: %s", exc)
-                yield (
-                    f"event: response.failed\n"
-                    f"data: {json.dumps({'type': 'response.failed', 'response': {'id': response_id, 'status': 'failed', 'error': {'type': 'upstream_error', 'code': type(exc).__name__, 'message': str(exc)}}}, ensure_ascii=False)}\n\n"
-                )
-            except Exception:
-                log.exception("stream event generator failed")
-                yield (
-                    f"event: error\n"
-                    f"data: {json.dumps({'type': 'error', 'code': 'internal_error', 'message': 'stream processing failed'})}\n\n"
-                )
 
-        return StreamingResponse(
-            event_generator(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
-    resp = await upstream_client.post(url, json=upstream_payload, headers=headers)
-    if resp.status_code != 200:
-        raise HTTPException(resp.status_code, resp.text)
-
-    if _is_anthropic():
-        anthropic_resp = resp.json()
-        result = anthropic_response_to_responses(anthropic_resp, response_id)
-        _persist_conversation(
-            body, response_id, request_messages, assistant_message_from_anthropic(anthropic_resp)
-        )
-    else:
-        chat_resp = resp.json()
-        result = chat_response_to_responses(chat_resp, response_id)
-        _persist_conversation(
-            body, response_id, request_messages, assistant_message_from_chat(chat_resp)
-        )
-    return JSONResponse(result)
+@app.post("/v1/messages")
+async def handle_messages(request: Request):
+    body = await _parse_json(request)
+    log.info("messages model=%s stream=%s", body.get("model"), body.get("stream"))
+    return await proxy_handler.handle("anthropic", body)
 
 
 @app.get("/health")
 async def health():
-    base = config.ANTHROPIC_BASE_URL if _is_anthropic() else config.BASE_URL
+    registry = load_backends()
+    backends_info = [
+        {
+            "name": b.name,
+            "url": b.url,
+            "protocol": b.protocol,
+            "models": b.models,
+            "keys_count": len(b.keys),
+            "strategy": b.strategy,
+        }
+        for b in registry.backends
+    ]
+    default = registry.default
     return {
         "status": "ok",
-        "upstream_protocol": config.UPSTREAM_PROTOCOL,
-        "upstream_base_url": base,
-        "provider": detect_provider(base),
+        "version": "0.4.0",
+        "backends": backends_info,
+        "default_backend": default.name,
+        "upstream_protocol": default.protocol,
+        "upstream_base_url": default.url,
+        "provider": detect_provider(default.url),
         "default_model": config.DEFAULT_MODEL,
         "reasoning_model": config.REASONING_MODEL,
-        "api_key_set": bool(_upstream_api_key()),
         "proxy_auth_enabled": bool(config.PROXY_API_KEY),
         "upstream_max_retries": config.UPSTREAM_MAX_RETRIES,
         "conversation_store_size": conversation_store.size,
+        "multi_backend": len(registry.backends) > 1 or registry.backends[0].name != "env-default",
     }
 
 
 @app.get("/v1/models")
 async def list_models():
-    if not _upstream_api_key():
-        raise HTTPException(500, "API key is not set")
+    registry = load_backends()
+    models = registry.all_models()
+    if not models:
+        models = [config.DEFAULT_MODEL]
 
-    if _is_anthropic():
-        return JSONResponse({
-            "object": "list",
-            "data": [{"id": config.DEFAULT_MODEL, "object": "model", "owned_by": "codex-switch"}],
-        })
+    data = [{"id": m, "object": "model", "owned_by": "codex-switch"} for m in models]
+    default = registry.default
 
-    fallback = {
-        "object": "list",
-        "data": [{"id": config.DEFAULT_MODEL, "object": "model", "owned_by": "codex-switch"}],
-    }
-    url = f"{config.BASE_URL.rstrip('/')}/models"
-    try:
-        resp = await upstream_client.get(url, headers=_openai_auth_headers())
-        if resp.status_code == 200:
-            return JSONResponse(resp.json())
-    except Exception as exc:
-        log.warning("upstream /models failed: %s", exc)
-    return JSONResponse(fallback)
+    if default.protocol == "openai" and default.keys:
+        url = f"{default.url.rstrip('/')}/models"
+        try:
+            resp = await upstream_client.get(url, headers=auth_headers("openai", default.keys[0]))
+            if resp.status_code == 200:
+                return JSONResponse(resp.json())
+        except Exception as exc:
+            log.warning("upstream /models failed: %s", exc)
+
+    return JSONResponse({"object": "list", "data": data})
 
 
 def run():
+    _reload_backends()
+    registry = load_backends()
     log.info(
-        "Starting codex-switch on http://0.0.0.0:%d (protocol=%s)",
-        config.PORT, config.UPSTREAM_PROTOCOL,
+        "Starting codex-switch on http://0.0.0.0:%d (%d backend(s), default=%s)",
+        config.PORT, len(registry.backends), registry.default.name,
     )
     uvicorn.run("main:app", host="0.0.0.0", port=config.PORT, reload=False)
 

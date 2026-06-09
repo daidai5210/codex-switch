@@ -25,10 +25,11 @@ def responses_tools_to_chat(tools) -> list[dict]:
     return result
 
 
-def build_chat_payload(body: dict) -> dict:
+def build_chat_payload(body: dict, *, base_url: str | None = None) -> dict:
     """Convert a Responses API request body to Chat Completions format."""
-    model, messages = build_messages(body)
-    profile = get_provider_profile(config.BASE_URL)
+    url = base_url or config.BASE_URL
+    model, messages = build_messages(body, base_url=url, protocol="openai")
+    profile = get_provider_profile(url)
 
     payload: dict = {
         "model": model,

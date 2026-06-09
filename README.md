@@ -89,7 +89,45 @@ Auto-detected from `BASE_URL` hostname:
 | MiniMax | `minimax` | `tool_choice` → `auto` |
 | Generic | other | Standard mapping |
 
-## Phase 2 + 3 features
+## Phase 2: Multi-upstream routing & three-protocol proxy
+
+Clients may call **any** of these endpoints; codex-switch converts to each backend's native protocol:
+
+| Endpoint | Protocol | Typical client |
+|----------|----------|----------------|
+| `POST /v1/responses` | OpenAI Responses | Codex CLI |
+| `POST /v1/chat/completions` | OpenAI Chat | Generic OpenAI SDK |
+| `POST /v1/messages` | Anthropic Messages | Claude Code |
+
+### Configure multiple backends
+
+Copy `backends.yaml.example` → `backends.yaml` (gitignored). Global settings stay in `.env` (`PORT`, `PROXY_API_KEY`).
+
+```yaml
+default_backend: deepseek-1
+
+backends:
+  - name: deepseek-1
+    url: https://api.deepseek.com/v1
+    protocol: openai
+    models: [deepseek-chat]
+    keys: [sk-key-1, sk-key-2]
+    strategy: round_robin    # round_robin | random | failover | least_busy
+    max_concurrency: 5
+
+  - name: claude-relay
+    url: https://api.anthropic.com
+    protocol: anthropic
+    models: [claude-sonnet-4-20250514]
+    keys: [sk-ant-xxx]
+    strategy: failover
+```
+
+If `backends.yaml` is missing, codex-switch falls back to single-backend `.env` mode (unchanged from Phase 1).
+
+See `docs/phase2-design.md` for architecture and research notes.
+
+## Phase 3 features
 
 - **Conversation store**: `previous_response_id` with LRU + TTL; `store: false` to skip
 - **Streaming tool calls**: `response.function_call_arguments.delta` events
@@ -114,14 +152,23 @@ python scripts/smoke_test.py
 codex-switch/
 ├── main.py
 ├── config.py
+├── backends.yaml.example     # Multi-upstream config template
+├── router/
+│   ├── backend.py            # Backend registry
+│   ├── pool.py               # API key pool & strategies
+│   ├── selector.py           # Route selection
+│   ├── concurrency.py        # Per-key semaphores
+│   └── handler.py            # Convert + forward
 ├── convert/
 │   ├── messages.py           # Shared message building
 │   ├── request.py            # Responses → Chat Completions
 │   ├── anthropic_request.py  # Responses → Anthropic Messages
+│   ├── chat_anthropic.py     # Chat ↔ Anthropic (bidirectional)
 │   ├── response.py           # Chat → Responses
 │   ├── anthropic_response.py # Anthropic → Responses
 │   ├── streaming.py          # Chat SSE → Responses SSE
 │   └── anthropic_streaming.py
+├── docs/phase2-design.md
 ├── store/context.py          # Conversation LRU store
 ├── providers/                # Per-vendor adaptations
 ├── upstream/client.py        # Retry logic
@@ -135,4 +182,4 @@ codex-switch/
 - Persistent conversation store (Redis/SQLite)
 - Built-in Codex tools passthrough (`computer_use`, `web_search`)
 - Metrics / observability
-- Multi-upstream routing
+- Weighted routing & Redis-backed rate limits

@@ -20,15 +20,17 @@ from store.context import ConversationStore
 def test_health_fields():
     import asyncio
     from main import health
+    from router.backend import reset_registry
 
     with patch.object(config, "UPSTREAM_PROTOCOL", "openai"), \
          patch.object(config, "BASE_URL", "https://api.deepseek.com/v1"), \
          patch.object(config, "API_KEY", "test-key"):
+        reset_registry()
         result = asyncio.run(health())
         assert result["status"] == "ok"
         assert result["upstream_protocol"] == "openai"
         assert result["provider"] == "deepseek"
-        assert result["api_key_set"] is True
+        assert result["backends"]
     print("  [ok] health endpoint fields")
 
 

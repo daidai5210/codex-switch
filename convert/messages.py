@@ -67,11 +67,24 @@ def responses_input_to_messages(input_data) -> list[dict]:
     return messages
 
 
-def build_messages(body: dict) -> tuple[str, list[dict]]:
+def build_messages(
+    body: dict,
+    *,
+    base_url: str | None = None,
+    protocol: str | None = None,
+    default_model: str | None = None,
+    reasoning_model: str | None = None,
+) -> tuple[str, list[dict]]:
     """Build model name and chat-style messages from a Responses API body."""
-    base_url = config.ANTHROPIC_BASE_URL if config.UPSTREAM_PROTOCOL == "anthropic" else config.BASE_URL
+    upstream_protocol = protocol or config.UPSTREAM_PROTOCOL
+    if base_url is None:
+        base_url = config.ANTHROPIC_BASE_URL if upstream_protocol == "anthropic" else config.BASE_URL
     profile = get_provider_profile(base_url)
-    model = profile.resolve_model(body, config.DEFAULT_MODEL, config.REASONING_MODEL)
+    model = profile.resolve_model(
+        body,
+        default_model or config.DEFAULT_MODEL,
+        reasoning_model or config.REASONING_MODEL,
+    )
 
     messages: list[dict] = []
     history = store_context.conversation_store.resolve_base_messages(body)

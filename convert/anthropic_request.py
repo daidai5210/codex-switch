@@ -77,9 +77,10 @@ def chat_messages_to_anthropic(messages: list[dict]) -> tuple[str | None, list[d
     return system, anthropic_messages
 
 
-def build_anthropic_payload(body: dict) -> dict:
+def build_anthropic_payload(body: dict, *, base_url: str | None = None) -> dict:
     """Convert a Responses API request body to Anthropic Messages format."""
-    model, messages = build_messages(body)
+    url = base_url or config.ANTHROPIC_BASE_URL
+    model, messages = build_messages(body, base_url=url, protocol="anthropic")
     system, anthropic_messages = chat_messages_to_anthropic(messages)
 
     payload: dict = {
