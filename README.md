@@ -162,12 +162,15 @@ Defaults when omitted: `vision: false`, `context_window: 128000`.
 
 Token estimate uses a lightweight heuristic (text length ÷ 4 + ~1024 per image). Check `/v1/models` or `/health` for configured capabilities.
 
-### Two routing modes: explicit model vs `auto`
+### Two routing modes: explicit model vs `ark-auto`
 
 | `model` in request | Behavior |
 |--------------------|----------|
 | **Specific name** (e.g. `MiniMax-M3`) | **Direct route** — use that exact model/backend. No silent substitution. Returns 404 if not in `backends.yaml`, 400 if vision/context insufficient. |
-| **`auto`** (or omitted) | **Pool route** — pick from `auto` pool among models that fit vision + context. Strategy: `random` or `round_robin`. API keys still load-balanced per backend `strategy`. |
+| **`ark-auto`** | **Pool route** — pick from auto pool among models that fit vision + context. Strategy: `random` or `round_robin`. API keys still load-balanced per backend `strategy`. |
+| **Unknown / OpenAI native** (e.g. `gpt-5.4`, `gpt-5.4-mini`) | **Fallback to ark-auto pool** — Codex default model names are auto-routed when not in `backends.yaml`. |
+
+> Use `ark-auto` instead of `auto` to avoid conflicts with clients that treat `auto` as a built-in model name.
 
 Configure the auto pool in `backends.yaml`:
 
@@ -180,10 +183,10 @@ auto:
 Codex `config.toml` example for load balancing:
 
 ```toml
-model = "auto"
+model = "ark-auto"
 ```
 
-`/v1/models` lists `auto` as a virtual model plus all explicit models.
+`/v1/models` lists `ark-auto` as a virtual model plus all explicit models.
 
 See `docs/phase2-design.md` for architecture and research notes.
 

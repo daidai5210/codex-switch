@@ -9,7 +9,7 @@ from router.backend import Backend, BackendRegistry, CapabilityError, ModelNotFo
 from router.concurrency import concurrency_limiter
 from router.pool import AccountPool, FAILOVER_STATUSES
 from router.request_analysis import RequestProfile, analyze_request
-from router.routing_mode import is_auto_model
+from router.routing_mode import should_use_ark_auto_pool
 
 log = logging.getLogger("codex-switch")
 
@@ -58,7 +58,14 @@ class Selector:
         profile = analyze_request(client_protocol, body)
         requested_model = str(body.get("model") or "")
 
-        if is_auto_model(requested_model):
+        use_pool = should_use_ark_auto_pool(
+            requested_model,
+            model_registered=self.registry.has_model(requested_model),
+        )
+
+        if use_pool:
+            if requested_model and not self.registry.has_model(requested_model):
+                log.info("unknown model %s → ark-auto pool", requested_model)
             backend, spec = self.registry.resolve_auto(
                 needs_vision=profile.has_images,
                 estimated_tokens=profile.estimated_tokens,
@@ -81,7 +88,7 @@ class Selector:
         log.info(
             "route mode=%s client=%s backend=%s model=%s (requested=%s vision=%s tokens~%d)",
             routing_mode, client_protocol, backend.name, spec.name,
-            requested_model or "auto", profile.has_images, profile.estimated_tokens,
+            requested_model or "-", profile.has_images, profile.estimated_tokens,
         )
 
         return RouteSelection(

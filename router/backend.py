@@ -241,6 +241,9 @@ class BackendRegistry:
         entry = self._spec_index.get(model)
         return entry[1] if entry else None
 
+    def has_model(self, model: str | None) -> bool:
+        return bool(model and model in self._spec_index)
+
     def backend_for_model(self, model: str) -> Backend | None:
         return self._model_map.get(model)
 
@@ -333,7 +336,7 @@ class BackendRegistry:
                 f"auto pool: no model supports request (vision={needs_vision}, estimated_tokens≈{estimated_tokens})",
                 needs_vision=needs_vision,
                 estimated_tokens=estimated_tokens,
-                model="auto",
+                model="ark-auto",
             )
 
         backend, spec = self._pick_from_eligible(eligible)
@@ -383,11 +386,13 @@ class BackendRegistry:
             }
             for backend, spec in self.all_specs()
         ]
+        from router.routing_mode import POOL_MODEL_ID
+
         models.insert(0, {
-            "id": "auto",
+            "id": POOL_MODEL_ID,
             "object": "model",
             "owned_by": "codex-switch",
-            "routing": "auto",
+            "routing": "ark-auto",
             "auto_strategy": self.auto_pool.strategy,
             "auto_pool_size": len(self.auto_pool.models) or len(self.all_specs()),
         })

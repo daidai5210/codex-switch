@@ -23,7 +23,7 @@ models_catalog:
 
 default_backend: deepseek-1
 
-# model=auto: load-balance across capable models (random or round_robin)
+# Codex model=ark-auto: load-balance across capable models (random or round_robin)
 auto:
   strategy: random       # random | round_robin
   models: []             # empty = all models in all backends; or list specific models

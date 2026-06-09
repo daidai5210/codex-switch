@@ -122,7 +122,7 @@ class TestCapabilityRouting(unittest.TestCase):
         reg = self._registry()
         sel = Selector(reg)
         route = sel.select("chat", {
-            "model": "auto",
+            "model": "ark-auto",
             "messages": [{"role": "user", "content": "hello"}],
         })
         self.assertEqual(route.routing_mode, "auto")
@@ -138,6 +138,19 @@ class TestCapabilityRouting(unittest.TestCase):
         })
         self.assertEqual(route.routing_mode, "explicit")
         self.assertEqual(route.model, "large-text")
+        sel.release_busy(route)
+
+    def test_selector_unknown_openai_model_falls_back_to_pool(self):
+        reg = self._registry()
+        sel = Selector(reg)
+        route = sel.select("responses", {
+            "model": "gpt-5.4",
+            "input": "hello",
+            "stream": True,
+        })
+        self.assertEqual(route.routing_mode, "auto")
+        self.assertTrue(route.auto_routed)
+        self.assertIn(route.model, ("small-text", "large-text", "vl-a", "vl-b"))
         sel.release_busy(route)
 
 
