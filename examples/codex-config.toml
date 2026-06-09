@@ -1,0 +1,75 @@
+# codex-switch example Codex configurations
+# Copy the relevant section into ~/.codex/config.toml (Windows: %USERPROFILE%\.codex\config.toml)
+
+# ── DeepSeek (OpenAI-compatible) ─────────────────────────────────────────────
+# .env: BASE_URL=https://api.deepseek.com/v1  DEFAULT_MODEL=deepseek-chat
+
+# model_provider = "codex-switch"
+# model = "deepseek-chat"
+#
+# [model_providers.codex-switch]
+# name = "codex-switch"
+# base_url = "http://127.0.0.1:8080/v1"
+# wire_api = "responses"
+# requires_openai_auth = false
+# env_key = "OPENAI_API_KEY"
+
+# ── Kimi / Moonshot ──────────────────────────────────────────────────────────
+# .env: BASE_URL=https://api.moonshot.cn/v1  DEFAULT_MODEL=moonshot-v1-8k
+
+# model_provider = "codex-switch"
+# model = "moonshot-v1-8k"
+#
+# [model_providers.codex-switch]
+# name = "codex-switch"
+# base_url = "http://127.0.0.1:8080/v1"
+# wire_api = "responses"
+# requires_openai_auth = false
+# env_key = "OPENAI_API_KEY"
+
+# ── GLM / Zhipu ──────────────────────────────────────────────────────────────
+# .env: BASE_URL=https://open.bigmodel.cn/api/paas/v4  DEFAULT_MODEL=glm-4
+
+# model_provider = "codex-switch"
+# model = "glm-4"
+#
+# [model_providers.codex-switch]
+# name = "codex-switch"
+# base_url = "http://127.0.0.1:8080/v1"
+# wire_api = "responses"
+# requires_openai_auth = false
+# env_key = "OPENAI_API_KEY"
+
+# ── Qwen / DashScope ─────────────────────────────────────────────────────────
+# .env: BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1  DEFAULT_MODEL=qwen-plus
+
+# model_provider = "codex-switch"
+# model = "qwen-plus"
+#
+# [model_providers.codex-switch]
+# name = "codex-switch"
+# base_url = "http://127.0.0.1:8080/v1"
+# wire_api = "responses"
+# requires_openai_auth = false
+# env_key = "OPENAI_API_KEY"
+
+# ── Anthropic upstream (e.g. domestic Anthropic-compatible relay) ────────────
+# .env: UPSTREAM_PROTOCOL=anthropic  ANTHROPIC_BASE_URL=https://your-relay.com  DEFAULT_MODEL=claude-sonnet-4-20250514
+
+# model_provider = "codex-switch"
+# model = "claude-sonnet-4-20250514"
+#
+# [model_providers.codex-switch]
+# name = "codex-switch"
+# base_url = "http://127.0.0.1:8080/v1"
+# wire_api = "responses"
+# requires_openai_auth = false
+# env_key = "OPENAI_API_KEY"
+
+# ── With proxy authentication enabled ────────────────────────────────────────
+# .env: PROXY_API_KEY=your-local-secret
+# Codex config needs a bearer token matching PROXY_API_KEY:
+#
+# [model_providers.codex-switch]
+# experimental_bearer_token = "your-local-secret"
+# requires_openai_auth = true

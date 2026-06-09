@@ -1,0 +1,138 @@
+# codex-switch
+
+Local proxy that accepts Codex CLI's OpenAI **Responses API** requests and forwards them to domestic **Chat Completions** or **Anthropic Messages** APIs, with bidirectional protocol conversion.
+
+```
+Codex ──POST /v1/responses──▶ [codex-switch:8080] ──▶ upstream (OpenAI or Anthropic)
+       ◀── SSE (Responses)──
+```
+
+## Quick start
+
+### Option A: Python
+
+```bash
+cd codex-switch
+cp .env.example .env   # edit API_KEY, BASE_URL, DEFAULT_MODEL
+pip install -r requirements.txt
+python main.py
+```
+
+Or use helper scripts: `.\start.ps1` (Windows) / `./start.sh` (Linux/macOS)
+
+### Option B: Docker
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+curl http://127.0.0.1:8080/health
+```
+
+### Configure Codex
+
+See `examples/codex-config.toml` for ready-to-use configs for DeepSeek, Kimi, GLM, Qwen, and Anthropic upstream.
+
+Minimal config (`~/.codex/config.toml`):
+
+```toml
+model_provider = "codex-switch"
+model = "deepseek-chat"
+
+[model_providers.codex-switch]
+name = "codex-switch"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+requires_openai_auth = false
+env_key = "OPENAI_API_KEY"
+```
+
+## Environment variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `UPSTREAM_PROTOCOL` | `openai` or `anthropic` | `openai` |
+| `API_KEY` | OpenAI-compatible upstream key | — |
+| `BASE_URL` | OpenAI-compatible upstream URL | `https://api.deepseek.com/v1` |
+| `ANTHROPIC_API_KEY` | Anthropic key (falls back to `API_KEY`) | — |
+| `ANTHROPIC_BASE_URL` | Anthropic upstream URL | `https://api.anthropic.com` |
+| `DEFAULT_MODEL` | Model for OpenAI native names | `deepseek-chat` |
+| `REASONING_MODEL` | Model when `reasoning.effort` is set | `deepseek-reasoner` |
+| `PROXY_API_KEY` | Optional Bearer auth for incoming requests | — |
+| `UPSTREAM_MAX_RETRIES` | Retries for 429/502/503/timeout | `2` |
+| `PORT` | Proxy listen port | `8080` |
+| `CONVERSATION_TTL_SECONDS` | `previous_response_id` store TTL | `7200` |
+
+## Anthropic upstream
+
+Use when your relay speaks the Anthropic Messages API (e.g. Claude-compatible domestic gateways):
+
+```env
+UPSTREAM_PROTOCOL=anthropic
+ANTHROPIC_BASE_URL=https://your-anthropic-relay.com
+ANTHROPIC_API_KEY=sk-ant-xxx
+DEFAULT_MODEL=claude-sonnet-4-20250514
+```
+
+Codex still talks Responses API to codex-switch; the proxy converts to/from Anthropic Messages (`POST /v1/messages`) internally. Tool calls, streaming, and conversation store all work the same from Codex's perspective.
+
+## Provider profiles
+
+Auto-detected from `BASE_URL` hostname:
+
+| Provider | Host hints | Adaptations |
+|----------|------------|-------------|
+| DeepSeek | `deepseek` | `reasoning.effort` → `REASONING_MODEL` |
+| Moonshot/Kimi | `moonshot`, `kimi` | `max_completion_tokens`; `tool_choice` → `auto` |
+| GLM/Zhipu | `bigmodel`, `glm`, `zhipu` | Flatten content arrays |
+| Qwen/DashScope | `dashscope`, `aliyuncs` | Flatten content; `enable_thinking` on reasoning |
+| SiliconFlow | `siliconflow` | Reasoning model switch |
+| MiniMax | `minimax` | `tool_choice` → `auto` |
+| Generic | other | Standard mapping |
+
+## Phase 2 + 3 features
+
+- **Conversation store**: `previous_response_id` with LRU + TTL; `store: false` to skip
+- **Streaming tool calls**: `response.function_call_arguments.delta` events
+- **Anthropic upstream**: full Responses ↔ Anthropic Messages conversion
+- **Upstream retry**: exponential backoff for 429/502/503/timeout
+- **Proxy auth**: optional `PROXY_API_KEY` Bearer token
+- **Docker**: `Dockerfile` + `docker-compose.yml`
+
+## Tests
+
+```bash
+# Unit tests
+python -m unittest discover -s tests -v
+
+# Smoke test (conversion + health, no real API)
+python scripts/smoke_test.py
+```
+
+## Project structure
+
+```
+codex-switch/
+├── main.py
+├── config.py
+├── convert/
+│   ├── messages.py           # Shared message building
+│   ├── request.py            # Responses → Chat Completions
+│   ├── anthropic_request.py  # Responses → Anthropic Messages
+│   ├── response.py           # Chat → Responses
+│   ├── anthropic_response.py # Anthropic → Responses
+│   ├── streaming.py          # Chat SSE → Responses SSE
+│   └── anthropic_streaming.py
+├── store/context.py          # Conversation LRU store
+├── providers/                # Per-vendor adaptations
+├── upstream/client.py        # Retry logic
+├── examples/codex-config.toml
+├── scripts/smoke_test.py
+└── tests/
+```
+
+## Phase 4 (future)
+
+- Persistent conversation store (Redis/SQLite)
+- Built-in Codex tools passthrough (`computer_use`, `web_search`)
+- Metrics / observability
+- Multi-upstream routing
