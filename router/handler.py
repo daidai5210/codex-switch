@@ -200,8 +200,7 @@ class ProxyHandler:
         client = selection.client_protocol
         backend_proto = selection.backend_protocol
         model = payload.get("model", selection.model)
-        key = selection.api_key
-        headers = auth_headers(backend_proto, key)
+        backend = selection.backend
 
         def on_complete_responses(output: list[dict]):
             if response_id and client == "responses":
@@ -211,43 +210,74 @@ class ProxyHandler:
                     messages.append(assistant)
                     conversation_store.save(response_id, messages, parent_id=body.get("previous_response_id"))
 
-        async def event_generator() -> AsyncIterator[str]:
-            try:
-                async for upstream in self.upstream.stream_post(url, json=payload, headers=headers):
-                    if upstream.status_code != 200:
-                        err = await upstream.aread()
-                        log.error("upstream stream error %d: %s", upstream.status_code, err[:300])
-                        if client == "responses":
-                            yield (
-                                f"event: error\n"
-                                f"data: {json.dumps({'type': 'error', 'code': upstream.status_code, 'message': err.decode()})}\n\n"
-                            )
-                        elif client == "anthropic":
-                            yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': err.decode()}})}\n\n"
-                        else:
-                            yield f"data: {json.dumps({'error': {'message': err.decode(), 'code': upstream.status_code}})}\n\n"
-                        return
+        def _stream_error_chunk(status_code: int, message: str) -> str:
+            if client == "responses":
+                return (
+                    f"event: error\n"
+                    f"data: {json.dumps({'type': 'error', 'code': status_code, 'message': message})}\n\n"
+                )
+            if client == "anthropic":
+                return f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': message}})}\n\n"
+            return f"data: {json.dumps({'error': {'message': message, 'code': status_code}})}\n\n"
 
-                    if client == "responses" and backend_proto == "anthropic":
-                        stream_fn = stream_anthropic_to_responses
-                        async for chunk in stream_fn(upstream, response_id or uid("resp"), model, on_complete=on_complete_responses):
-                            yield chunk
-                    elif client == "responses":
-                        async for chunk in stream_chat_to_responses(
-                            upstream, response_id or uid("resp"), model, on_complete=on_complete_responses
-                        ):
-                            yield chunk
-                    elif client == "chat" and backend_proto == "anthropic":
-                        async for chunk in stream_anthropic_to_chat(upstream, model):
-                            yield chunk
-                    elif client == "anthropic" and backend_proto == "openai":
-                        async for chunk in stream_chat_to_anthropic(upstream, model):
-                            yield chunk
-                    else:
-                        async for line in upstream.aiter_lines():
-                            if line:
-                                yield line + "\n"
-                        return
+        async def _yield_upstream(upstream: httpx.Response, key: str) -> AsyncIterator[str]:
+            if client == "responses" and backend_proto == "anthropic":
+                async for chunk in stream_anthropic_to_responses(
+                    upstream, response_id or uid("resp"), model, on_complete=on_complete_responses
+                ):
+                    yield chunk
+            elif client == "responses":
+                async for chunk in stream_chat_to_responses(
+                    upstream, response_id or uid("resp"), model, on_complete=on_complete_responses
+                ):
+                    yield chunk
+            elif client == "chat" and backend_proto == "anthropic":
+                async for chunk in stream_anthropic_to_chat(upstream, model):
+                    yield chunk
+            elif client == "anthropic" and backend_proto == "openai":
+                async for chunk in stream_chat_to_anthropic(upstream, model):
+                    yield chunk
+            else:
+                async for line in upstream.aiter_lines():
+                    if line:
+                        yield line + "\n"
+
+        async def event_generator() -> AsyncIterator[str]:
+            key = selection.api_key
+            tried: set[str] = set()
+            try:
+                while True:
+                    tried.add(key)
+                    headers = auth_headers(backend_proto, key)
+                    retry = False
+                    async with concurrency_limiter.acquire(backend.name, key, backend.max_concurrency):
+                        async for upstream in self.upstream.stream_post(url, json=payload, headers=headers):
+                            if upstream.status_code != 200:
+                                err = await upstream.aread()
+                                log.error("upstream stream error %d: %s", upstream.status_code, err[:300])
+                                if (
+                                    upstream.status_code in FAILOVER_STATUSES
+                                    and len(tried) < len(backend.keys)
+                                ):
+                                    next_key = self.selector.failover_key(selection, upstream.status_code)
+                                    if next_key and next_key not in tried:
+                                        log.warning(
+                                            "backend %s stream key failover after %d",
+                                            backend.name, upstream.status_code,
+                                        )
+                                        key = next_key
+                                        selection.api_key = key
+                                        retry = True
+                                        break
+                                yield _stream_error_chunk(upstream.status_code, err.decode())
+                                return
+
+                            async for chunk in _yield_upstream(upstream, key):
+                                yield chunk
+                            return
+                    if retry:
+                        continue
+                    break
             except STREAM_READ_ERRORS as exc:
                 log.warning("stream read error: %s", exc)
                 if client == "responses":
@@ -258,9 +288,8 @@ class ProxyHandler:
                 else:
                     yield f"data: {json.dumps({'error': str(exc)})}\n\n"
 
-        media = "text/event-stream"
         return StreamingResponse(
             event_generator(),
-            media_type=media,
+            media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
