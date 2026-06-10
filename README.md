@@ -167,8 +167,18 @@ Token estimate uses a lightweight heuristic (text length ÷ 4 + ~1024 per image)
 | `model` in request | Behavior |
 |--------------------|----------|
 | **Specific name** (e.g. `MiniMax-M3`) | **Direct route** — use that exact model/backend. No silent substitution. Returns 404 if not in `backends.yaml`, 400 if vision/context insufficient. |
-| **`ark-auto`** | **Pool route** — pick from auto pool among models that fit vision + context. Strategy: `random` or `round_robin`. API keys still load-balanced per backend `strategy`. |
+| **`ark-auto`** | **Pool route** — pick from the protocol-specific auto pool among models that fit vision + context. Strategy: `random` or `round_robin`. API keys still load-balanced per backend `strategy`. |
 | **Unknown / OpenAI native** (e.g. `gpt-5.4`, `gpt-5.4-mini`) | **Fallback to ark-auto pool** — Codex default model names are auto-routed when not in `backends.yaml`. |
+
+**Protocol-aware ark-auto pools** — the auto pool is split by client protocol:
+
+| Client protocol | Endpoint | ark-auto pool source |
+|-----------------|----------|----------------------|
+| `responses` | `POST /v1/responses` (Codex) | `protocol: openai` backends only |
+| `chat` | `POST /v1/chat/completions` | `protocol: openai` backends only |
+| `anthropic` | `POST /v1/messages` (Claude Code) | `protocol: anthropic` backends only |
+
+Vision and context-window filtering still apply within each protocol pool. Unknown model fallback uses the same protocol-based pool rules.
 
 > Use `ark-auto` instead of `auto` to avoid conflicts with clients that treat `auto` as a built-in model name.
 

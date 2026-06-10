@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_CONTEXT_WINDOW = 128_000
+# Keep headroom so token heuristics do not land on models near their real API limit.
+CONTEXT_HEADROOM_RATIO = 0.88
 
 
 @dataclass
@@ -18,8 +20,10 @@ class ModelSpec:
     def fits(self, *, needs_vision: bool, estimated_tokens: int) -> bool:
         if needs_vision and not self.vision:
             return False
-        if self.context_window > 0 and estimated_tokens > self.context_window:
-            return False
+        if self.context_window > 0:
+            limit = int(self.context_window * CONTEXT_HEADROOM_RATIO)
+            if estimated_tokens > limit:
+                return False
         return True
 
 

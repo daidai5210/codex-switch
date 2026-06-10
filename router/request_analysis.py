@@ -6,11 +6,14 @@ import json
 from dataclasses import dataclass
 
 from convert.utils import extract_text
+from store.context import conversation_store
 
 # Rough heuristics (no tiktoken dependency)
 CHARS_PER_TOKEN = 4
 TOKENS_PER_IMAGE = 1024
-REQUEST_OVERHEAD_TOKENS = 256
+REQUEST_OVERHEAD_TOKENS = 512
+DEFAULT_OUTPUT_RESERVE = 8192
+TOKEN_SAFETY_MARGIN = 1.15
 
 IMAGE_CONTENT_TYPES = frozenset({
     "image",
@@ -29,6 +32,8 @@ class RequestProfile:
     estimated_tokens: int
     image_count: int
     text_chars: int
+    history_chars: int = 0
+    output_reserve: int = 0
 
 
 def _part_is_image(part: dict) -> bool:
@@ -80,9 +85,15 @@ def _scan_message(msg: dict, stats: dict) -> None:
     if not isinstance(msg, dict):
         return
     _scan_content(msg.get("content"), stats)
-    for block in msg.get("content", []) if isinstance(msg.get("content"), list) else []:
-        if isinstance(block, dict) and block.get("type") == "tool_result":
-            _scan_content(block.get("content"), stats)
+    content = msg.get("content")
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                _scan_content(block.get("content"), stats)
+    if msg.get("tool_calls"):
+        stats["text_chars"] += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
+    if msg.get("tool_call_id"):
+        stats["text_chars"] += len(str(msg.get("content", "")))
 
 
 def _scan_responses_input(input_data, stats: dict) -> None:
@@ -114,14 +125,34 @@ def _scan_responses_input(input_data, stats: dict) -> None:
             stats["text_chars"] += len(str(fn.get("name", ""))) + len(str(fn.get("arguments", "")))
 
 
+def _output_reserve(body: dict) -> int:
+    for key in ("max_output_tokens", "max_tokens", "max_completion_tokens"):
+        val = body.get(key)
+        if val is not None:
+            try:
+                return max(int(val), 1024)
+            except (TypeError, ValueError):
+                pass
+    return DEFAULT_OUTPUT_RESERVE
+
+
 def analyze_request(client_protocol: str, body: dict) -> RequestProfile:
     stats = {"has_images": False, "image_count": 0, "text_chars": 0}
+    history_chars = 0
 
     instructions = body.get("instructions") or body.get("system")
     if instructions:
         stats["text_chars"] += len(str(instructions))
 
     if client_protocol == "responses":
+        history = conversation_store.resolve_base_messages(body)
+        hist_stats = {"has_images": False, "image_count": 0, "text_chars": 0}
+        for msg in history:
+            _scan_message(msg, hist_stats)
+        history_chars = hist_stats["text_chars"]
+        stats["text_chars"] += history_chars
+        stats["has_images"] = stats["has_images"] or hist_stats["has_images"]
+        stats["image_count"] += hist_stats["image_count"]
         _scan_responses_input(body.get("input", body.get("messages", [])), stats)
     elif client_protocol == "chat":
         for msg in body.get("messages") or []:
@@ -137,13 +168,35 @@ def analyze_request(client_protocol: str, body: dict) -> RequestProfile:
         except (TypeError, ValueError):
             stats["text_chars"] += len(str(tools))
 
+    output_reserve = _output_reserve(body)
     text_tokens = stats["text_chars"] // CHARS_PER_TOKEN
     image_tokens = stats["image_count"] * TOKENS_PER_IMAGE
-    estimated = text_tokens + image_tokens + REQUEST_OVERHEAD_TOKENS
+    base = text_tokens + image_tokens + REQUEST_OVERHEAD_TOKENS + output_reserve
+    estimated = int(base * TOKEN_SAFETY_MARGIN)
 
     return RequestProfile(
         has_images=stats["has_images"],
         estimated_tokens=max(estimated, REQUEST_OVERHEAD_TOKENS),
         image_count=stats["image_count"],
         text_chars=stats["text_chars"],
+        history_chars=history_chars,
+        output_reserve=output_reserve,
     )
+
+
+def is_context_overflow_error(status_code: int, err_body: bytes | str) -> bool:
+    if status_code not in (400, 413):
+        return False
+    text = err_body.decode(errors="replace") if isinstance(err_body, bytes) else err_body
+    lower = text.lower()
+    hints = (
+        "context",
+        "token",
+        "too long",
+        "maximum",
+        "input length",
+        "invalidparameter",
+        "context_length",
+        "max_tokens",
+    )
+    return any(h in lower for h in hints)

@@ -279,7 +279,22 @@ class BackendRegistry:
             return [(b, s) for b, s in self.all_specs() if s.name in allowed]
         return self.all_specs()
 
-    def _pick_from_eligible(self, eligible: list[tuple[Backend, ModelSpec]]) -> tuple[Backend, ModelSpec]:
+    def _pick_from_eligible(
+        self,
+        eligible: list[tuple[Backend, ModelSpec]],
+        *,
+        estimated_tokens: int,
+    ) -> tuple[Backend, ModelSpec]:
+        # Large requests: prefer the largest context window to avoid upstream 400
+        large_threshold = 80_000
+        if estimated_tokens >= large_threshold:
+            eligible = sorted(
+                eligible,
+                key=lambda x: x[1].context_window if x[1].context_window > 0 else 10**12,
+                reverse=True,
+            )
+            return eligible[0]
+
         if self.auto_pool.strategy == "round_robin":
             with self._auto_lock:
                 idx = self._auto_rr_index % len(eligible)
@@ -324,25 +339,36 @@ class BackendRegistry:
     def resolve_auto(
         self,
         *,
+        client_protocol: str = "openai",
         needs_vision: bool,
         estimated_tokens: int,
+        exclude: set[tuple[str, str]] | None = None,
     ) -> tuple[Backend, ModelSpec]:
-        """Auto route: load-balance across capable models in the auto pool."""
-        pool_entries = self._auto_pool_entries()
+        """Auto route: load-balance across capable models in the protocol-specific auto pool."""
+        from router.routing_mode import pool_protocol_for_client
+
+        pool_protocol = pool_protocol_for_client(client_protocol)
+        pool_entries = [
+            (b, s) for b, s in self._auto_pool_entries() if b.protocol == pool_protocol
+        ]
         eligible = self._filter_eligible(pool_entries, needs_vision=needs_vision, estimated_tokens=estimated_tokens)
+
+        if exclude:
+            eligible = [(b, s) for b, s in eligible if (b.name, s.name) not in exclude]
 
         if not eligible:
             raise CapabilityError(
-                f"auto pool: no model supports request (vision={needs_vision}, estimated_tokens≈{estimated_tokens})",
+                f"auto pool ({pool_protocol}): no model supports request "
+                f"(vision={needs_vision}, estimated_tokens≈{estimated_tokens})",
                 needs_vision=needs_vision,
                 estimated_tokens=estimated_tokens,
                 model="ark-auto",
             )
 
-        backend, spec = self._pick_from_eligible(eligible)
+        backend, spec = self._pick_from_eligible(eligible, estimated_tokens=estimated_tokens)
         log.info(
-            "auto pool (%s) → model %s on backend %s (vision=%s tokens~%d)",
-            self.auto_pool.strategy, spec.name, backend.name, needs_vision, estimated_tokens,
+            "auto pool (%s/%s) → model %s on backend %s (vision=%s tokens~%d)",
+            pool_protocol, self.auto_pool.strategy, spec.name, backend.name, needs_vision, estimated_tokens,
         )
         return backend, spec
 
@@ -350,6 +376,7 @@ class BackendRegistry:
         self,
         model_hint: str | None,
         *,
+        client_protocol: str = "openai",
         needs_vision: bool,
         estimated_tokens: int,
     ) -> tuple[Backend, ModelSpec]:
@@ -357,7 +384,11 @@ class BackendRegistry:
         from router.routing_mode import is_auto_model
 
         if is_auto_model(model_hint):
-            return self.resolve_auto(needs_vision=needs_vision, estimated_tokens=estimated_tokens)
+            return self.resolve_auto(
+                client_protocol=client_protocol,
+                needs_vision=needs_vision,
+                estimated_tokens=estimated_tokens,
+            )
         return self.resolve_explicit(
             model_hint or "",
             needs_vision=needs_vision,

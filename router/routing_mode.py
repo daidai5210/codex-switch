@@ -32,3 +32,14 @@ def should_use_ark_auto_pool(model: str | None, *, model_registered: bool) -> bo
     if not (model or "").strip():
         return True
     return not model_registered
+
+
+def pool_protocol_for_client(client_protocol: str) -> str:
+    """Map client protocol to ark-auto pool filter (openai | anthropic).
+
+    responses and chat both convert to OpenAI Chat Completions upstream;
+    anthropic clients use the Anthropic Messages pool.
+    """
+    if client_protocol == "anthropic":
+        return "anthropic"
+    return "openai"

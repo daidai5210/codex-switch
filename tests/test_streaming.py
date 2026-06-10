@@ -86,6 +86,63 @@ class TestStreamingErrorHandling(unittest.TestCase):
         event_types = [t for t, _ in _parse_events(events)]
         self.assertIn("response.completed", event_types)
         self.assertNotIn("response.failed", event_types)
+        self.assertIn("response.content_part.added", event_types)
+        self.assertIn("response.content_part.done", event_types)
+
+    def test_reasoning_first_stream_codex_order(self):
+        """Reasoning models must register output item before reasoning deltas."""
+        async def aiter_lines():
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}'
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"ing"}}]}'
+            yield 'data: {"choices":[{"delta":{"content":"answer"}}]}'
+            yield "data: [DONE]"
+
+        upstream = MagicMock()
+        upstream.aiter_lines = aiter_lines
+
+        async def collect():
+            return [event async for event in stream_chat_to_responses(upstream, "resp_r", "glm-5")]
+
+        events = asyncio.run(collect())
+        event_types = [t for t, _ in _parse_events(events)]
+
+        reasoning_added = event_types.index("response.output_item.added")
+        first_reasoning_delta = event_types.index("response.reasoning_summary_text.delta")
+        self.assertLess(reasoning_added, first_reasoning_delta)
+
+        self.assertIn("response.reasoning_summary_text.done", event_types)
+        self.assertIn("response.reasoning_summary_part.done", event_types)
+        self.assertIn("response.completed", event_types)
+
+        completed = next(data for t, data in _parse_events(events) if t == "response.completed")
+        self.assertEqual(completed["response"]["status"], "completed")
+        output_types = [item["type"] for item in completed["response"]["output"]]
+        self.assertIn("reasoning", output_types)
+        self.assertIn("message", output_types)
+
+    def test_reasoning_only_then_tools(self):
+        async def aiter_lines():
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"plan"}}]}'
+            yield 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":""}}]}}]}'
+            yield 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}'
+            yield "data: [DONE]"
+
+        upstream = MagicMock()
+        upstream.aiter_lines = aiter_lines
+
+        async def collect():
+            return [event async for event in stream_chat_to_responses(upstream, "resp_tools", "deepseek")]
+
+        events = asyncio.run(collect())
+        event_types = [t for t, _ in _parse_events(events)]
+
+        reasoning_done = event_types.index("response.output_item.done")
+        tool_added = next(
+            i for i, t in enumerate(event_types)
+            if t == "response.output_item.added" and _parse_events(events)[i][1]["item"]["type"] == "function_call"
+        )
+        self.assertLess(reasoning_done, tool_added)
+        self.assertIn("response.completed", event_types)
 
 
 class TestUpstreamStreamTimeout(unittest.TestCase):

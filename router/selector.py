@@ -9,7 +9,7 @@ from router.backend import Backend, BackendRegistry, CapabilityError, ModelNotFo
 from router.concurrency import concurrency_limiter
 from router.pool import AccountPool, FAILOVER_STATUSES
 from router.request_analysis import RequestProfile, analyze_request
-from router.routing_mode import should_use_ark_auto_pool
+from router.routing_mode import is_auto_model, should_use_ark_auto_pool
 
 log = logging.getLogger("codex-switch")
 
@@ -64,9 +64,14 @@ class Selector:
         )
 
         if use_pool:
-            if requested_model and not self.registry.has_model(requested_model):
+            if (
+                requested_model
+                and not is_auto_model(requested_model)
+                and not self.registry.has_model(requested_model)
+            ):
                 log.info("unknown model %s → ark-auto pool", requested_model)
             backend, spec = self.registry.resolve_auto(
+                client_protocol=client_protocol,
                 needs_vision=profile.has_images,
                 estimated_tokens=profile.estimated_tokens,
             )
@@ -114,6 +119,39 @@ class Selector:
         for key in pool.failover_keys(exclude=selection.api_key):
             return key
         return None
+
+    def acquire_auto_route(
+        self,
+        client_protocol: str,
+        body: dict,
+        profile: RequestProfile,
+        *,
+        requested_model: str,
+        exclude: set[tuple[str, str]] | None = None,
+    ) -> RouteSelection:
+        """Pick another ark-auto backend/model (e.g. after context overflow)."""
+        backend, spec = self.registry.resolve_auto(
+            client_protocol=client_protocol,
+            needs_vision=profile.has_images,
+            estimated_tokens=profile.estimated_tokens,
+            exclude=exclude,
+        )
+        pool = self.pool_for(backend)
+        api_key = pool.acquire()
+        log.warning(
+            "ark-auto reroute → %s on %s (tokens~%d)",
+            spec.name, backend.name, profile.estimated_tokens,
+        )
+        return RouteSelection(
+            backend=backend,
+            api_key=api_key,
+            client_protocol=client_protocol,
+            model=spec.name,
+            requested_model=requested_model,
+            profile=profile,
+            auto_routed=True,
+            routing_mode="auto",
+        )
 
 
 __all__ = [

@@ -37,6 +37,7 @@ from convert.utils import uid
 from router.concurrency import concurrency_limiter
 from router.pool import FAILOVER_STATUSES
 from router.backend import CapabilityError, ModelNotFoundError
+from router.request_analysis import is_context_overflow_error
 from router.selector import RouteSelection, Selector
 from store.context import conversation_store
 from upstream.client import STREAM_READ_ERRORS, UpstreamClient
@@ -170,21 +171,30 @@ class ProxyHandler:
             )
 
         if is_stream:
-            return await self._stream(selection, body, upstream_payload, url, response_id, request_messages)
+            return await self._stream(selection, body, response_id, request_messages)
 
-        data = await self._post_with_failover(selection, url, upstream_payload)
+        data = await self._post_with_failover(selection, body, url, upstream_payload)
         if selection.client_protocol == "responses" and response_id:
             _persist_responses(body, response_id, request_messages, data, selection.backend_protocol)
         result = convert_upstream_response(selection, data, response_id)
         return JSONResponse(result)
 
-    async def _post_with_failover(self, selection: RouteSelection, url: str, payload: dict) -> dict:
-        key = selection.api_key
-        backend = selection.backend
-        tried: set[str] = set()
+    async def _post_with_failover(
+        self,
+        selection: RouteSelection,
+        body: dict,
+        url: str,
+        payload: dict,
+    ) -> dict:
+        current = selection
+        tried_keys: set[str] = set()
+        tried_models: set[tuple[str, str]] = set()
 
         while True:
-            tried.add(key)
+            backend = current.backend
+            key = current.api_key
+            tried_keys.add(key)
+            tried_models.add((backend.name, current.model))
             headers = auth_headers(backend.protocol, key)
             async with concurrency_limiter.acquire(backend.name, key, backend.max_concurrency):
                 resp = await self.upstream.post(url, json=payload, headers=headers)
@@ -192,15 +202,39 @@ class ProxyHandler:
             if resp.status_code == 200:
                 return resp.json()
 
-            if resp.status_code in FAILOVER_STATUSES and len(tried) < len(backend.keys):
-                next_key = self.selector.failover_key(selection, resp.status_code)
-                if next_key and next_key not in tried:
+            err_body = resp.content
+            if (
+                current.auto_routed
+                and is_context_overflow_error(resp.status_code, err_body)
+            ):
+                try:
+                    profile = current.profile
+                    if profile is None:
+                        raise CapabilityError("missing profile", model="ark-auto")
+                    current = self.selector.acquire_auto_route(
+                        current.client_protocol,
+                        body,
+                        profile,
+                        requested_model=current.requested_model,
+                        exclude=tried_models,
+                    )
+                    body = dict(body)
+                    body["model"] = current.model
+                    payload = build_upstream_payload(current, body)
+                    url = current.upstream_url()
+                    tried_keys.clear()
+                    continue
+                except CapabilityError:
+                    pass
+
+            if resp.status_code in FAILOVER_STATUSES and len(tried_keys) < len(backend.keys):
+                next_key = self.selector.failover_key(current, resp.status_code)
+                if next_key and next_key not in tried_keys:
                     log.warning(
                         "backend %s key failover after %d, trying next key",
                         backend.name, resp.status_code,
                     )
-                    key = next_key
-                    selection.api_key = key
+                    current.api_key = key = next_key
                     continue
 
             raise HTTPException(resp.status_code, resp.text)
@@ -209,43 +243,50 @@ class ProxyHandler:
         self,
         selection: RouteSelection,
         body: dict,
-        payload: dict,
-        url: str,
         response_id: str | None,
         request_messages: list[dict],
     ) -> StreamingResponse:
-        client = selection.client_protocol
-        backend_proto = selection.backend_protocol
-        model = payload.get("model", selection.model)
-        backend = selection.backend
+        handler = self
 
-        def on_complete_responses(output: list[dict]):
-            if response_id and client == "responses":
+        def on_complete_responses(output: list[dict], client_protocol: str):
+            if response_id and client_protocol == "responses":
                 assistant = assistant_message_from_output(output)
                 if assistant and conversation_store.should_store(body):
                     messages = list(request_messages)
                     messages.append(assistant)
                     conversation_store.save(response_id, messages, parent_id=body.get("previous_response_id"))
 
-        def _stream_error_chunk(status_code: int, message: str) -> str:
-            if client == "responses":
+        def _stream_error_chunk(client_protocol: str, status_code: int, message: str) -> str:
+            if client_protocol == "responses":
                 return (
                     f"event: error\n"
                     f"data: {json.dumps({'type': 'error', 'code': status_code, 'message': message})}\n\n"
                 )
-            if client == "anthropic":
+            if client_protocol == "anthropic":
                 return f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'message': message}})}\n\n"
             return f"data: {json.dumps({'error': {'message': message, 'code': status_code}})}\n\n"
 
-        async def _yield_upstream(upstream: httpx.Response, key: str) -> AsyncIterator[str]:
+        async def _yield_upstream(
+            upstream: httpx.Response,
+            current: RouteSelection,
+            model: str,
+        ) -> AsyncIterator[str]:
+            client = current.client_protocol
+            backend_proto = current.backend_protocol
             if client == "responses" and backend_proto == "anthropic":
                 async for chunk in stream_anthropic_to_responses(
-                    upstream, response_id or uid("resp"), model, on_complete=on_complete_responses
+                    upstream,
+                    response_id or uid("resp"),
+                    model,
+                    on_complete=lambda o: on_complete_responses(o, client),
                 ):
                     yield chunk
             elif client == "responses":
                 async for chunk in stream_chat_to_responses(
-                    upstream, response_id or uid("resp"), model, on_complete=on_complete_responses
+                    upstream,
+                    response_id or uid("resp"),
+                    model,
+                    on_complete=lambda o: on_complete_responses(o, client),
                 ):
                     yield chunk
             elif client == "chat" and backend_proto == "anthropic":
@@ -260,36 +301,66 @@ class ProxyHandler:
                         yield line + "\n"
 
         async def event_generator() -> AsyncIterator[str]:
-            key = selection.api_key
-            tried: set[str] = set()
+            current = selection
+            tried_keys: set[str] = set()
+            tried_models: set[tuple[str, str]] = set()
+            stream_body = dict(body)
             try:
                 while True:
-                    tried.add(key)
+                    backend = current.backend
+                    backend_proto = backend.protocol
+                    client = current.client_protocol
+                    stream_body["model"] = current.model
+                    payload = build_upstream_payload(current, stream_body)
+                    url = current.upstream_url()
+                    model = payload.get("model", current.model)
+                    key = current.api_key
+                    tried_keys.add(key)
+                    tried_models.add((backend.name, current.model))
                     headers = auth_headers(backend_proto, key)
                     retry = False
                     async with concurrency_limiter.acquire(backend.name, key, backend.max_concurrency):
-                        async for upstream in self.upstream.stream_post(url, json=payload, headers=headers):
+                        async for upstream in handler.upstream.stream_post(url, json=payload, headers=headers):
                             if upstream.status_code != 200:
                                 err = await upstream.aread()
                                 log.error("upstream stream error %d: %s", upstream.status_code, err[:300])
                                 if (
-                                    upstream.status_code in FAILOVER_STATUSES
-                                    and len(tried) < len(backend.keys)
+                                    current.auto_routed
+                                    and is_context_overflow_error(upstream.status_code, err)
                                 ):
-                                    next_key = self.selector.failover_key(selection, upstream.status_code)
-                                    if next_key and next_key not in tried:
+                                    try:
+                                        profile = current.profile
+                                        if profile is None:
+                                            raise CapabilityError("missing profile", model="ark-auto")
+                                        current = handler.selector.acquire_auto_route(
+                                            client,
+                                            stream_body,
+                                            profile,
+                                            requested_model=current.requested_model,
+                                            exclude=tried_models,
+                                        )
+                                        tried_keys.clear()
+                                        retry = True
+                                        break
+                                    except CapabilityError:
+                                        pass
+                                if (
+                                    upstream.status_code in FAILOVER_STATUSES
+                                    and len(tried_keys) < len(backend.keys)
+                                ):
+                                    next_key = handler.selector.failover_key(current, upstream.status_code)
+                                    if next_key and next_key not in tried_keys:
                                         log.warning(
                                             "backend %s stream key failover after %d",
                                             backend.name, upstream.status_code,
                                         )
-                                        key = next_key
-                                        selection.api_key = key
+                                        current.api_key = key = next_key
                                         retry = True
                                         break
-                                yield _stream_error_chunk(upstream.status_code, err.decode())
+                                yield _stream_error_chunk(client, upstream.status_code, err.decode())
                                 return
 
-                            async for chunk in _yield_upstream(upstream, key):
+                            async for chunk in _yield_upstream(upstream, current, model):
                                 yield chunk
                             return
                     if retry:
@@ -297,7 +368,7 @@ class ProxyHandler:
                     break
             except STREAM_READ_ERRORS as exc:
                 log.warning("stream read error: %s", exc)
-                if client == "responses":
+                if selection.client_protocol == "responses":
                     yield (
                         f"event: response.failed\n"
                         f"data: {json.dumps({'type': 'response.failed', 'response': {'id': response_id, 'status': 'failed', 'error': {'type': 'upstream_error', 'message': str(exc)}}}, ensure_ascii=False)}\n\n"

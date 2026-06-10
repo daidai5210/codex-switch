@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from router.backend import Backend, BackendRegistry, CapabilityError, ModelNotFoundError
 from router.model_spec import ModelSpec
-from router.request_analysis import analyze_request
+from router.request_analysis import analyze_request, is_context_overflow_error
 from router.selector import Selector
 
 
@@ -79,6 +79,27 @@ class TestCapabilityRouting(unittest.TestCase):
         )
         return BackendRegistry([b1, b2], default_name="text-only")
 
+    def _mixed_protocol_registry(self) -> BackendRegistry:
+        openai_backend = Backend(
+            name="openai-pool",
+            url="https://openai.example/v1",
+            protocol="openai",
+            model_specs=[
+                ModelSpec("gpt-like", context_window=128_000, vision=False),
+            ],
+            keys=["k-openai"],
+        )
+        anthropic_backend = Backend(
+            name="anthropic-pool",
+            url="https://anthropic.example",
+            protocol="anthropic",
+            model_specs=[
+                ModelSpec("claude-like", context_window=200_000, vision=False),
+            ],
+            keys=["k-anthropic"],
+        )
+        return BackendRegistry([openai_backend, anthropic_backend], default_name="openai-pool")
+
     def test_explicit_model_fits(self):
         reg = self._registry()
         backend, spec = reg.resolve_explicit("large-text", needs_vision=False, estimated_tokens=50_000)
@@ -98,20 +119,59 @@ class TestCapabilityRouting(unittest.TestCase):
     def test_auto_picks_capable_model(self):
         reg = self._registry()
         with patch("router.backend.random.choice", side_effect=lambda xs: xs[0]):
-            backend, spec = reg.resolve_auto(needs_vision=False, estimated_tokens=1000)
+            backend, spec = reg.resolve_auto(client_protocol="chat", needs_vision=False, estimated_tokens=1000)
         self.assertIn(spec.name, ("small-text", "large-text", "vl-a", "vl-b"))
 
     def test_auto_vision_routes_to_vision_model(self):
         reg = self._registry()
         with patch("router.backend.random.choice", side_effect=lambda xs: xs[0]):
-            backend, spec = reg.resolve_auto(needs_vision=True, estimated_tokens=1000)
+            backend, spec = reg.resolve_auto(client_protocol="chat", needs_vision=True, estimated_tokens=1000)
         self.assertTrue(spec.vision)
         self.assertEqual(backend.name, "vision")
 
     def test_auto_no_capable_model_raises(self):
         reg = self._registry()
         with self.assertRaises(CapabilityError):
-            reg.resolve_auto(needs_vision=True, estimated_tokens=500_000)
+            reg.resolve_auto(client_protocol="chat", needs_vision=True, estimated_tokens=500_000)
+
+    def test_auto_openai_pool_excludes_anthropic_backends(self):
+        reg = self._mixed_protocol_registry()
+        with patch("router.backend.random.choice", side_effect=lambda xs: xs[0]):
+            backend, spec = reg.resolve_auto(client_protocol="responses", needs_vision=False, estimated_tokens=1000)
+        self.assertEqual(backend.protocol, "openai")
+        self.assertEqual(spec.name, "gpt-like")
+
+    def test_auto_anthropic_pool_excludes_openai_backends(self):
+        reg = self._mixed_protocol_registry()
+        with patch("router.backend.random.choice", side_effect=lambda xs: xs[0]):
+            backend, spec = reg.resolve_auto(client_protocol="anthropic", needs_vision=False, estimated_tokens=1000)
+        self.assertEqual(backend.protocol, "anthropic")
+        self.assertEqual(spec.name, "claude-like")
+
+    def test_selector_anthropic_client_uses_anthropic_pool(self):
+        reg = self._mixed_protocol_registry()
+        sel = Selector(reg)
+        route = sel.select("anthropic", {
+            "model": "ark-auto",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 100,
+        })
+        self.assertEqual(route.routing_mode, "auto")
+        self.assertEqual(route.backend.protocol, "anthropic")
+        self.assertEqual(route.model, "claude-like")
+        sel.release_busy(route)
+
+    def test_selector_unknown_model_uses_protocol_pool(self):
+        reg = self._mixed_protocol_registry()
+        sel = Selector(reg)
+        route = sel.select("anthropic", {
+            "model": "claude-sonnet-4",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 100,
+        })
+        self.assertEqual(route.routing_mode, "auto")
+        self.assertEqual(route.backend.protocol, "anthropic")
+        sel.release_busy(route)
 
     def test_explicit_image_on_text_model_raises(self):
         reg = self._registry()
@@ -139,6 +199,31 @@ class TestCapabilityRouting(unittest.TestCase):
         self.assertEqual(route.routing_mode, "explicit")
         self.assertEqual(route.model, "large-text")
         sel.release_busy(route)
+
+    def test_auto_large_context_prefers_largest_window(self):
+        reg = self._registry()
+        backend, spec = reg.resolve_auto(
+            client_protocol="chat",
+            needs_vision=False,
+            estimated_tokens=90_000,
+        )
+        self.assertEqual(spec.name, "large-text")
+        self.assertEqual(backend.name, "text-only")
+
+    def test_auto_exclude_tried_model(self):
+        reg = self._registry()
+        backend, spec = reg.resolve_auto(
+            client_protocol="chat",
+            needs_vision=False,
+            estimated_tokens=1000,
+            exclude={("text-only", "small-text")},
+        )
+        self.assertNotEqual((backend.name, spec.name), ("text-only", "small-text"))
+
+    def test_context_overflow_error_detection(self):
+        body = b'{"error":{"message":"Range of input length should be [1, 202752]"}}'
+        self.assertTrue(is_context_overflow_error(400, body))
+        self.assertFalse(is_context_overflow_error(401, body))
 
     def test_selector_unknown_openai_model_falls_back_to_pool(self):
         reg = self._registry()
